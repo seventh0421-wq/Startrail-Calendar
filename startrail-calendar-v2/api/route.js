@@ -3,7 +3,7 @@ import {issueLinkCode,unlinkDiscord} from './discord-link.js';
 import {getApps,initializeApp,cert} from 'firebase-admin/app';
 import {getAuth} from 'firebase-admin/auth';
 import {getFirestore} from 'firebase-admin/firestore';
-import {cleanEmail,cleanEvent,cleanProfile,joinEvent,leaveEvent,setPrefs,assignRole,copyForUpdate,referencedMemberIds,hydrateEventNames,fail} from './domain.js';
+import {cleanEmail,cleanEvent,cleanProfile,joinEvent,leaveEvent,setPrefs,assignRole,copyForUpdate,referencedMemberIds,hydrateEventNames,ensureOfficialEditor,fail} from './domain.js';
 import {syncAnnouncement,siteOrigin} from './discord.js';
 
 const stamp=()=>new Date().toISOString();
@@ -71,11 +71,12 @@ async function action(db, actor, body){
     case 'list': {
       // Keep yearly birthdays visible even after many newer activity records.
       // Notes use a separate category query (single-field Firestore index).
-      const [snap, notesSnap]=await Promise.all([
+      const [snap, notesSnap, officialSnap]=await Promise.all([
         db.collection('events').orderBy('date','desc').limit(250).get(),
-        db.collection('events').where('category','==','note').limit(100).get()
+        db.collection('events').where('category','==','note').limit(100).get(),
+        db.collection('events').where('category','==','official').limit(100).get()
       ]);
-      const unique=new Map([...snap.docs,...notesSnap.docs].map(doc=>[doc.id,parseEvent(doc)]));
+      const unique=new Map([...snap.docs,...notesSnap.docs,...officialSnap.docs].map(doc=>[doc.id,parseEvent(doc)]));
       const events=[...unique.values()];
       // Names saved inside old events are snapshots, not authoritative profiles.
       // Resolve all referenced members once per refresh, in bounded batches.
@@ -93,13 +94,15 @@ async function action(db, actor, body){
     }
     case 'create': {
       const fields=cleanEvent(body.event);
+      ensureOfficialEditor(actor,fields.category);
       const ref=db.collection('events').doc();
       const e={...fields,id:ref.id,host:actor.name,hostId:actor.uid,
-        participants:fields.category==='note'?[]:[{id:actor.uid,name:actor.name}],waitlist:[],status:'active',revision:1,createdAt:stamp(),updatedAt:stamp()};
+        participants:['note','official'].includes(fields.category)?[]:[{id:actor.uid,name:actor.name}],waitlist:[],status:'active',revision:1,createdAt:stamp(),updatedAt:stamp()};
       await ref.create(copyForUpdate(e));return {event:e};
     }
     case 'update':return transactionEvent(db,body.id,actor,e=>{
       if(!isManager(actor,e))fail('只有主揪或管理員可以修改活動',403);
+      ensureOfficialEditor(actor,body.event?.category,e.category);
       if(e.status!=='active')fail('已取消的活動不能編輯');
       const fields=cleanEvent(body.event,e);
       if(fields.cap && fields.cap<e.participants.length)fail('名額小於報名人數');
@@ -115,6 +118,7 @@ async function action(db, actor, body){
     });
     case 'cancel':return transactionEvent(db,body.id,actor,e=>{
       if(!isManager(actor,e))fail('只有主揪或管理員能取消活動',403);
+      ensureOfficialEditor(actor,e.category);
       return {...e,status:'cancelled'};
     });
     case 'discordSync': {
@@ -122,7 +126,7 @@ async function action(db, actor, body){
       if(!snap.exists)fail('找不到這場活動',404);
       const event=parseEvent(snap);
       if(!isManager(actor,event))fail('只有主揪或管理員可以同步 Discord 公告',403);
-      if(event.category==='note')fail('記事不會發送 Discord 揪團公告');
+      if(['note','official'].includes(event.category))fail('這類日程不會發送 Discord 揪團公告');
       return {event};
     }
     case 'profile': {
@@ -171,7 +175,7 @@ export async function POST(request){
     const result=await action(db,actor,body);
     // Send only after the Firestore mutation commits. Discord errors never undo
     // a successful event creation, registration, or assignment.
-    if(['create','update','join','leave','prefs','assign','cancel','discordSync'].includes(body.action)&&result.event?.id&&result.event.category!=='note'){
+    if(['create','update','join','leave','prefs','assign','cancel','discordSync'].includes(body.action)&&result.event?.id&&!['note','official'].includes(result.event.category)){
       try{result.discord=await syncAnnouncement(db,result.event.id,siteOrigin(request.url));}
       catch(error){
         console.error('Startrail Discord sync:',error.message);

@@ -121,7 +121,7 @@ export async function syncAnnouncement(db,eventId,origin,options={}){
   if(!discordConfigured(env))return {status:'unconfigured'};
   // Defensive boundary: notes must never be posted as joinable Discord announcements.
   const initial=await db.collection('events').doc(eventId).get();
-  if(initial.exists&&initial.data()?.category==='note')return {status:'skipped'};
+  if(initial.exists&&['note','official'].includes(initial.data()?.category))return {status:'skipped'};
   const announcements=db.collection('discordAnnouncements');
   const ref=announcements.doc(eventId);
   const channelId=env.DISCORD_CHANNEL_ID;

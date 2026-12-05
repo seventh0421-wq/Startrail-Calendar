@@ -5,7 +5,29 @@ export const TEMPLATE = Object.freeze({
   24: {tank: 3, healer: 6, dps: 15}
 });
 export const ROLES = ['tank','healer','dps'];
-const cats = ['battle','explore','photo','rp','other','note'];
+const cats = ['battle','explore','photo','rp','other','note','official'];
+export const STYLE_COLORS = Object.freeze(['rose','mint','sky','lavender','gold','coral']);
+export const STYLE_ICONS = Object.freeze(['⚔️','🗺️','📸','🎭','⭐','📌','📣','🎂','💗','🌙','✨']);
+export const DEFAULT_STYLE = Object.freeze({
+  battle:['rose','⚔️'],explore:['mint','🗺️'],photo:['sky','📸'],
+  rp:['lavender','🎭'],other:['gold','⭐'],note:['lavender','📌'],official:['coral','📣']
+});
+export function styleFor(event){
+  const category=cats.includes(event?.category)?event.category:'other';
+  const [defaultColor,defaultIcon]=DEFAULT_STYLE[category];
+  const noteIcon=category==='note'?(event.noteType==='birthday'?'🎂':event.noteType==='anniversary'?'💗':'📌'):defaultIcon;
+  return {styleColor:STYLE_COLORS.includes(event.styleColor)?event.styleColor:defaultColor,
+    styleIcon:STYLE_ICONS.includes(event.styleIcon)?event.styleIcon:noteIcon};
+}
+function cleanOfficialUrl(value){
+  const text=str(value,400);
+  if(!text)return '';
+  let url;
+  try{url=new URL(text)}catch{fail('官方活動連結格式錯誤')}
+  if(url.protocol!=='https:'||!url.hostname||url.username||url.password)fail('官方活動連結必須是有效的 HTTPS 網址');
+  return url.href;
+}
+
 const NOTE_TYPES = ['birthday','anniversary','general'];
 export function fail(message, status=400) {const e = new Error(message); e.status=status; throw e;}
 export function str(v,max=100) {return typeof v==='string'?v.trim().slice(0,max):'';}
@@ -30,11 +52,13 @@ export function addCalendarDays(date, days=1) {
   return d.toISOString().slice(0,10);
 }
 export function effectiveEndDate(event) {
+  if(event.category==='official')return isValidDate(event.endDate)?event.endDate:event.date;
   if(!event.end)return event.date;
   // Legacy records have no endDate and could only be same-day events.
   return isValidDate(event.endDate)?event.endDate:(event.end<event.time?addCalendarDays(event.date):event.date);
 }
 export function scheduleText(event) {
+  if(event.category==='official')return effectiveEndDate(event)===event.date?`${event.date}（全天）`:`${event.date} → ${effectiveEndDate(event)}（全天）`;
   const beginning=`${event.date} ${event.time}`;
   if(!event.end)return beginning;
   const ending=effectiveEndDate(event);
@@ -63,14 +87,24 @@ export function cleanEvent(v, previous=null) {
   const submittedEndDate=str(v?.endDate,10);
   if(!isValidDate(date))fail('日期格式錯誤');
   const category=cats.includes(v?.category)?v.category:'other';
-  const isNote=category==='note';
-  if(previous && (previous.category==='note')!==isNote)fail('已發布的活動與記事不能互相轉換，請另外新增一筆');
+  const isNote=category==='note',isOfficial=category==='official';
+  if(previous && ((previous.category==='note')!==isNote || (previous.category==='official')!==isOfficial))
+    fail('已發布的活動、記事與官方活動不能互相轉換，請另外新增一筆');
+  const style=styleFor({...v,category});
+  if(isOfficial){
+    if(submittedEndDate&&!isValidDate(submittedEndDate))fail('官方活動結束日期格式錯誤');
+    if(submittedEndDate&&submittedEndDate<date)fail('官方活動結束日期不得早於開始日期');
+    return {title,date,time:'00:00',end:'',endDate:submittedEndDate||date,endDateManual:Boolean(submittedEndDate),
+      cap:0,category:'official',location:'',description:str(v?.description,1500),
+      officialUrl:cleanOfficialUrl(v?.officialUrl),roleEnabled:false,waitlistEnabled:false,
+      allDay:true,recurrence:'none',...style};
+  }
   if(isNote){
     return {title,date,time:'00:00',end:'',endDate:'',endDateManual:false,
       cap:0,category:'note',location:'',description:str(v?.description,1500),
       roleEnabled:false,waitlistEnabled:false,allDay:true,
       recurrence:v?.recurrence==='yearly'?'yearly':'none',
-      noteType:NOTE_TYPES.includes(v?.noteType)?v.noteType:'general'};
+      noteType:NOTE_TYPES.includes(v?.noteType)?v.noteType:'general',...style};
   }
   if(!isValidTime(time))fail('開始時間格式錯誤（請使用 24 小時制）');
   if(end&&!isValidTime(end))fail('結束時間格式錯誤（請使用 24 小時制）');
@@ -88,7 +122,7 @@ export function cleanEvent(v, previous=null) {
   return {title,date,time,end,endDate,endDateManual,cap,category,
     location:str(v?.location,100),description:str(v?.description,1500),
     roleEnabled:category==='battle'&&v?.roleEnabled===true,
-    waitlistEnabled:v?.waitlistEnabled===true};
+    waitlistEnabled:v?.waitlistEnabled===true,officialUrl:'',...style};
 }
 export function roleJobs(text) {
   return [...new Set(String(text||'').split(/[、，,／/;；\n]+/).map(x=>x.trim()).filter(Boolean))];
@@ -109,6 +143,7 @@ export function cleanPrefs(value) {
 }
 export function joinEvent(e, member, prefs) {
   if(e.category==='note')fail('記事不開放報名');
+  if(e.category==='official')fail('官方活動不開放報名');
   if(e.status!=='active')fail('活動已取消');
   if([...e.participants,...e.waitlist].some(p=>p.id===member.uid)) fail('你已報名這場活動');
   const participant={id:member.uid,name:member.name};
@@ -126,6 +161,7 @@ export function joinEvent(e, member, prefs) {
 }
 export function leaveEvent(e, uid) {
   if(e.category==='note')fail('記事沒有報名名單');
+  if(e.category==='official')fail('官方活動沒有報名名單');
   if(e.hostId===uid)fail('主揪預設參團，不能直接退出；請取消活動或修改活動',403);
   const copy=structuredClone(e);
   const before=copy.participants.length, beforeWait=copy.waitlist.length;
@@ -140,6 +176,7 @@ export function leaveEvent(e, uid) {
 }
 export function setPrefs(e, uid, prefs) {
   if(e.category==='note')fail('記事沒有職業志願');
+  if(e.category==='official')fail('官方活動沒有職業志願');
   if(!e.roleEnabled)fail('這場活動沒有開啟職業志願');
   const copy=structuredClone(e);
   const p=[...copy.participants,...copy.waitlist].find(x=>x.id===uid);
@@ -182,5 +219,9 @@ export function hydrateEventNames(event, memberNames) {
     participants: (event.participants || []).map(p => ({...p, name: nameFor(p.id, p.name)})),
     waitlist: (event.waitlist || []).map(p => ({...p, name: nameFor(p.id, p.name)}))
   };
+}
+export function ensureOfficialEditor(actor, category, priorCategory=null){
+  if((category==='official'||priorCategory==='official')&&actor?.role!=='admin')
+    fail('只有管理員可以新增或修改官方活動',403);
 }
 export function copyForUpdate(e){const copy=structuredClone(e);delete copy.id;return copy;}
